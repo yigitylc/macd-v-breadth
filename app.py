@@ -774,7 +774,7 @@ def create_comprehensive_plot(
     # Layout
     fig.update_layout(
         height=1200,
-        title_text='MACD-V Market Breadth Dashboard',
+        title_text='MACD-V',
         showlegend=True,
         legend=dict(
             orientation='h',
