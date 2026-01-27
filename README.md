@@ -22,11 +22,6 @@ Implementation based on: [MACD-V: Volatility Normalised Momentum (SSRN 4099617)]
   - Momentum thresholds (Extreme, Strong, Histogram OB/OS)
   - Trend EMAs (20/50/100/200)
 
-- **Toggle Options**:
-  - Show/Hide Stage Background Bands
-  - Show/Hide SPX EMAs
-  - Show/Hide Annotations
-
 ## Formulas (Per Paper)
 
 - `MACD-V = [(EMA(12) - EMA(26)) / ATR(26)] x 100` using Welles Wilder ATR smoothing
@@ -40,35 +35,6 @@ Implementation based on: [MACD-V: Volatility Normalised Momentum (SSRN 4099617)]
 - Weak/neutral: -50..+50
 - Histogram Stretched: > +40 (OB) / < -40 (OS)
 
-## Local Run (Windows PowerShell)
-
-```powershell
-cd streamlit_apps/macd-v-breadth
-
-# Create virtual environment
-python -m venv .venv
-
-# Activate
-.\.venv\Scripts\Activate.ps1
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Run the app
-python -m streamlit run app.py
-```
-
-The app will open at http://localhost:8501
-
-## Streamlit Community Cloud Deployment
-
-1. Push this folder to a GitHub repository
-2. Go to https://share.streamlit.io
-3. Connect your GitHub repo
-4. Set the main file path to `app.py`
-5. Deploy
-
-No secrets required - the app uses public data sources (yfinance, GitHub datasets).
 
 ## Data Sources
 
