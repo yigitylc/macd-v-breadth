@@ -16,7 +16,6 @@ Momentum Buckets (Paper Framework):
 Histogram Stretched Levels: > +40 (OB) / < -40 (OS)
 """
 
-import os
 import time
 import warnings
 warnings.filterwarnings("ignore")
@@ -26,7 +25,7 @@ import pandas as pd
 import yfinance as yf
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from typing import Tuple, List, Optional, Dict, Any
+from typing import Tuple, List, Dict, Any
 import streamlit as st
 
 # -----------------------------------------------------------------------------
@@ -48,15 +47,16 @@ st.sidebar.header("Settings")
 # Date range presets
 period_options = {
     "1Y": "1y",
+    "2Y": "2y",
     "3Y": "3y",
+    "4Y": "4y",
     "5Y": "5y",
-    "10Y": "10y",
-    "Max": "max"
+    "10Y": "10y"
 }
 selected_period_label = st.sidebar.selectbox(
     "Data Period",
     options=list(period_options.keys()),
-    index=2,  # Default: 5Y
+    index=4,  # Default: 5Y
     help="Historical data period to fetch"
 )
 PERIOD = period_options[selected_period_label]
@@ -100,8 +100,12 @@ show_annotations = st.sidebar.checkbox("Show annotations", value=True)
 # Derived parameters
 WARMUP_BARS = max(ATR_WIN, EMA_LONG, EMA_200) * 2
 CHUNK_SIZE = 50
-MAX_NA_THRESHOLD = 100
-PROBLEMATIC_TICKERS = ['BRK-B', 'BF-B']
+HISTORICAL_MEMBERSHIP_URL = (
+    "https://raw.githubusercontent.com/fja05680/sp500/master/"
+    "sp500_ticker_start_end.csv"
+)
+HISTORICAL_MEMBERSHIP_SOURCE = "fja05680/sp500: sp500_ticker_start_end.csv"
+STOOQ_DAILY_URL = "https://stooq.com/q/d/l/"
 
 # Regime colors
 REGIME_COLORS = {
@@ -142,16 +146,23 @@ with st.expander("Methodology (Paper Reference)"):
 
 **Notes:**
 - This implementation follows the paper's definitions exactly.
-- Wilder smoothing is used for ATR (alpha = 1/period, not 2/(period+1)).
-- S&P 500 constituents are fetched from multiple sources with fallback chain.
+- ATR is calculated using Welles Wilder’s smoothing method. This is equivalent to an exponential smoothing update with alpha = 1 / period. This differs from the standard EMA convention, where alpha = 2 / (period + 1).
+- Production breadth uses the current S&P 500 constituent list.
+- Price data is fetched from Yahoo Finance first, with Stooq used only for residual current-constituent OHLC failures.
+- The breadth denominator is dynamic by date and includes only tickers with valid MACD-V signal data.
     """)
 
 # -----------------------------------------------------------------------------
 # Data Fetching Functions
 # -----------------------------------------------------------------------------
-def _clean_tickers(tickers: List[str], dedupe_alphabet: bool = True) -> List[str]:
+def _to_yahoo_ticker(ticker: Any) -> str:
+    """Normalize S&P ticker spelling to Yahoo Finance style."""
+    return str(ticker).strip().upper().replace('.', '-')
+
+
+def _clean_tickers(tickers: List[str], dedupe_alphabet: bool = False) -> List[str]:
     """Clean ticker symbols for Yahoo Finance compatibility."""
-    tickers = [str(t).strip().replace('.', '-') for t in tickers if pd.notna(t)]
+    tickers = [_to_yahoo_ticker(t) for t in tickers if pd.notna(t)]
     seen = set()
     unique = []
     for t in tickers:
@@ -164,13 +175,129 @@ def _clean_tickers(tickers: List[str], dedupe_alphabet: bool = True) -> List[str
     return tickers
 
 
+def normalize_membership_intervals(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize ticker membership intervals from fja05680/sp500."""
+    required = {'ticker', 'start_date', 'end_date'}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Membership file missing columns: {', '.join(sorted(missing))}")
+
+    out = df[list(required)].copy()
+    out['ticker'] = out['ticker'].map(_to_yahoo_ticker)
+    out['start_date'] = pd.to_datetime(out['start_date'], errors='coerce').dt.normalize()
+    out['end_date'] = pd.to_datetime(out['end_date'], errors='coerce').dt.normalize()
+    out = out.dropna(subset=['ticker', 'start_date'])
+    out = out[(out['end_date'].isna()) | (out['end_date'] >= out['start_date'])]
+    out = out.sort_values(['ticker', 'start_date', 'end_date'], na_position='last')
+    return out.reset_index(drop=True)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_sp500_membership_intervals() -> pd.DataFrame:
+    """Load experimental point-in-time S&P 500 membership intervals."""
+    df = pd.read_csv(HISTORICAL_MEMBERSHIP_URL)
+    intervals = normalize_membership_intervals(df)
+    if intervals.empty:
+        raise RuntimeError("Historical S&P 500 membership source returned no intervals")
+    return intervals
+
+
+def resolve_period_window(
+    period: str,
+    membership_start: pd.Timestamp,
+    warmup_bars: int,
+    today: pd.Timestamp = None
+) -> Tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
+    """Return chart start, download start, and exclusive download end."""
+    as_of = pd.Timestamp.today().normalize() if today is None else pd.Timestamp(today).normalize()
+    if period == "max":
+        chart_start = pd.Timestamp(membership_start).normalize()
+    elif period.endswith("y") and period[:-1].isdigit():
+        chart_start = as_of - pd.DateOffset(years=int(period[:-1]))
+    else:
+        raise ValueError(f"Unsupported period: {period}")
+
+    warmup_days = max(int(warmup_bars * 2), 365)
+    download_start = (chart_start - pd.Timedelta(days=warmup_days)).normalize()
+    download_end = (as_of + pd.Timedelta(days=1)).normalize()
+    return chart_start.normalize(), download_start, download_end
+
+
+def resolve_current_period_window(
+    period: str,
+    warmup_bars: int,
+    today: pd.Timestamp = None
+) -> Tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
+    """Return chart start, warmup-adjusted download start, and exclusive end."""
+    if not period.endswith("y") or not period[:-1].isdigit():
+        raise ValueError(f"Unsupported current-constituent period: {period}")
+
+    as_of = pd.Timestamp.today().normalize() if today is None else pd.Timestamp(today).normalize()
+    chart_start = (as_of - pd.DateOffset(years=int(period[:-1]))).normalize()
+    warmup_days = max(int(warmup_bars * 2), 365)
+    download_start = (chart_start - pd.Timedelta(days=warmup_days)).normalize()
+    download_end = (as_of + pd.Timedelta(days=1)).normalize()
+    return chart_start, download_start, download_end
+
+
+def get_membership_universe(
+    intervals: pd.DataFrame,
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp
+) -> List[str]:
+    """Return tickers with any active S&P 500 interval overlapping the date window."""
+    start_date = pd.Timestamp(start_date).normalize()
+    end_date = pd.Timestamp(end_date).normalize()
+    overlaps = (
+        (intervals['start_date'] <= end_date) &
+        (intervals['end_date'].isna() | (intervals['end_date'] >= start_date))
+    )
+    return sorted(intervals.loc[overlaps, 'ticker'].dropna().unique().tolist())
+
+
+def build_active_membership_mask(
+    intervals: pd.DataFrame,
+    index: pd.Index,
+    tickers: List[str]
+) -> pd.DataFrame:
+    """Build date x ticker active-membership mask from start/end intervals."""
+    columns = _clean_tickers(list(tickers), dedupe_alphabet=False)
+    out = pd.DataFrame(False, index=index, columns=columns)
+    if out.empty:
+        return out
+
+    normalized_index = pd.DatetimeIndex(pd.to_datetime(index).normalize())
+    intervals = intervals[intervals['ticker'].isin(columns)]
+
+    for row in intervals.itertuples(index=False):
+        active = normalized_index >= row.start_date
+        if pd.notna(row.end_date):
+            active &= normalized_index <= row.end_date
+        out.loc[active, row.ticker] = True
+
+    return out
+
+
+def summarize_membership_source(intervals: pd.DataFrame) -> Dict[str, Any]:
+    """Summarize experimental historical membership source coverage."""
+    dated_ends = intervals['end_date'].dropna()
+    return {
+        'source': HISTORICAL_MEMBERSHIP_SOURCE,
+        'start': intervals['start_date'].min(),
+        'last_change': max(intervals['start_date'].max(), dated_ends.max()) if not dated_ends.empty else intervals['start_date'].max(),
+        'intervals': len(intervals),
+        'unique_tickers': intervals['ticker'].nunique(),
+        'open_intervals': int(intervals['end_date'].isna().sum()),
+    }
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_sp500_tickers() -> List[str]:
     """Fetch S&P 500 tickers with robust fallback chain."""
     # 1) GitHub dataset (most reliable)
     try:
         gh_url = "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/master/data/constituents.csv"
-        df = pd.read_csv(gh_url, timeout=15)
+        df = pd.read_csv(gh_url)
         tickers = df['Symbol'].dropna().astype(str).tolist()
         if len(tickers) >= 400:
             return _clean_tickers(tickers)
@@ -195,14 +322,17 @@ def get_sp500_tickers() -> List[str]:
     raise RuntimeError("Could not fetch S&P 500 tickers from any source!")
 
 
-def extract_wide_dataframe(df: pd.DataFrame, column: str) -> pd.DataFrame:
+def extract_wide_dataframe(df: pd.DataFrame, column: str, tickers: List[str] = None) -> pd.DataFrame:
     """Extract a wide DataFrame for a single OHLC field from yfinance output."""
     if df is None or df.empty:
         raise ValueError("DataFrame is empty or None")
 
     if not isinstance(df.columns, pd.MultiIndex):
         if column in df.columns:
-            return df[[column]].copy()
+            out = df[[column]].copy()
+            if tickers and len(tickers) == 1:
+                out = out.rename(columns={column: tickers[0]})
+            return out
         raise KeyError(f"Column '{column}' not found")
 
     level0 = df.columns.get_level_values(0)
@@ -212,32 +342,102 @@ def extract_wide_dataframe(df: pd.DataFrame, column: str) -> pd.DataFrame:
         result = df.xs(column, axis=1, level=0)
         if isinstance(result, pd.Series):
             result = result.to_frame()
+        result.columns = [_to_yahoo_ticker(c) for c in result.columns]
         return result
 
     if column in level1:
         result = df.xs(column, axis=1, level=1)
         if isinstance(result, pd.Series):
             result = result.to_frame()
+        result.columns = [_to_yahoo_ticker(c) for c in result.columns]
         return result
 
     raise KeyError(f"Column '{column}' not found in MultiIndex")
 
 
+def _normalize_price_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize OHLC frame index and collapse duplicate ticker columns."""
+    if df.empty:
+        return df
+    out = df.copy()
+    out.index = pd.DatetimeIndex(pd.to_datetime(out.index).tz_localize(None).normalize())
+    out.columns = [_to_yahoo_ticker(c) for c in out.columns]
+    out = out.sort_index()
+    if out.columns.duplicated().any():
+        out = out.T.groupby(level=0).first().T
+    return out
+
+
+def _stooq_symbol(ticker: str) -> str:
+    """Convert a Yahoo-style ticker to Stooq's daily URL symbol."""
+    return f"{ticker.lower()}.us"
+
+
+def fetch_stooq_ohlc(
+    ticker: str,
+    start: pd.Timestamp,
+    end: pd.Timestamp
+) -> Dict[str, pd.DataFrame]:
+    """Fetch daily OHLC from Stooq for one residual failed ticker."""
+    symbol = _stooq_symbol(ticker)
+    d1 = pd.Timestamp(start).strftime("%Y%m%d")
+    d2 = (pd.Timestamp(end) - pd.Timedelta(days=1)).strftime("%Y%m%d")
+    url = f"{STOOQ_DAILY_URL}?s={symbol}&d1={d1}&d2={d2}&i=d"
+    df = pd.read_csv(url)
+    required = {'Date', 'High', 'Low', 'Close'}
+    if df.empty or not required.issubset(df.columns):
+        raise ValueError(f"No Stooq OHLC returned for {ticker}")
+
+    df['Date'] = pd.to_datetime(df['Date'], errors='coerce')
+    df = df.dropna(subset=['Date']).set_index('Date').sort_index()
+    ticker = _to_yahoo_ticker(ticker)
+    return {
+        'High': pd.to_numeric(df['High'], errors='coerce').rename(ticker).to_frame(),
+        'Low': pd.to_numeric(df['Low'], errors='coerce').rename(ticker).to_frame(),
+        'Close': pd.to_numeric(df['Close'], errors='coerce').rename(ticker).to_frame(),
+    }
+
+
+def merge_fallback_ohlc(
+    base_ohlc: Dict[str, pd.DataFrame],
+    fallback_ohlc: Dict[str, pd.DataFrame]
+) -> Dict[str, pd.DataFrame]:
+    """Fill missing OHLC cells from a fallback source without overwriting Yahoo data."""
+    merged = {field: frame.copy() for field, frame in base_ohlc.items()}
+    for field, fallback in fallback_ohlc.items():
+        fallback = _normalize_price_frame(fallback)
+        if field not in merged or merged[field].empty:
+            merged[field] = fallback
+            continue
+
+        base = merged[field]
+        combined_index = base.index.union(fallback.index).sort_values()
+        base = base.reindex(combined_index)
+        fallback = fallback.reindex(combined_index)
+        for ticker in fallback.columns:
+            existing = base[ticker] if ticker in base.columns else pd.Series(index=combined_index, dtype=float)
+            base[ticker] = existing.combine_first(fallback[ticker])
+        merged[field] = base
+
+    return merged
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def download_data_chunked(
     tickers: List[str],
-    period: str,
-    chunk_size: int = CHUNK_SIZE,
-    max_na_threshold: int = MAX_NA_THRESHOLD
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    chunk_size: int = CHUNK_SIZE
 ) -> Tuple[pd.DataFrame, Dict[str, pd.DataFrame], Dict[str, Any]]:
     """Download OHLC data in chunks."""
-    problematics = set(t.replace('.', '-') for t in PROBLEMATIC_TICKERS)
-    clean_tickers = [t for t in tickers if t not in problematics]
+    clean_tickers = _clean_tickers(tickers, dedupe_alphabet=False)
+    start = pd.Timestamp(start).normalize()
+    end = pd.Timestamp(end).normalize()
 
     all_close = []
     all_high = []
     all_low = []
-    failed_tickers = []
+    yahoo_failed_tickers = []
 
     n_chunks = (len(clean_tickers) + chunk_size - 1) // chunk_size
     progress_bar = st.progress(0, text="Downloading data...")
@@ -250,7 +450,8 @@ def download_data_chunked(
         try:
             data = yf.download(
                 chunk,
-                period=period,
+                start=start.strftime("%Y-%m-%d"),
+                end=end.strftime("%Y-%m-%d"),
                 interval="1d",
                 auto_adjust=True,
                 progress=False,
@@ -258,22 +459,25 @@ def download_data_chunked(
             )
 
             if data is None or data.empty:
-                failed_tickers.extend(chunk)
+                yahoo_failed_tickers.extend(chunk)
                 continue
 
             try:
-                close_chunk = extract_wide_dataframe(data, 'Close')
-                high_chunk = extract_wide_dataframe(data, 'High')
-                low_chunk = extract_wide_dataframe(data, 'Low')
+                close_chunk = _normalize_price_frame(extract_wide_dataframe(data, 'Close', chunk))
+                high_chunk = _normalize_price_frame(extract_wide_dataframe(data, 'High', chunk))
+                low_chunk = _normalize_price_frame(extract_wide_dataframe(data, 'Low', chunk))
 
                 all_close.append(close_chunk)
                 all_high.append(high_chunk)
                 all_low.append(low_chunk)
+
+                downloaded = set(close_chunk.columns) & set(high_chunk.columns) & set(low_chunk.columns)
+                yahoo_failed_tickers.extend([t for t in chunk if t not in downloaded])
             except Exception:
-                failed_tickers.extend(chunk)
+                yahoo_failed_tickers.extend(chunk)
 
         except Exception:
-            failed_tickers.extend(chunk)
+            yahoo_failed_tickers.extend(chunk)
 
         if chunk_num < n_chunks:
             time.sleep(0.3)
@@ -283,45 +487,90 @@ def download_data_chunked(
     if not all_close:
         raise RuntimeError("No data downloaded successfully!")
 
-    close_df = pd.concat(all_close, axis=1)
-    high_df = pd.concat(all_high, axis=1)
-    low_df = pd.concat(all_low, axis=1)
+    close_df = _normalize_price_frame(pd.concat(all_close, axis=1))
+    high_df = _normalize_price_frame(pd.concat(all_high, axis=1))
+    low_df = _normalize_price_frame(pd.concat(all_low, axis=1))
 
-    # Drop high-NaN tickers
-    na_counts = close_df.isna().sum()
-    high_na_tickers = na_counts[na_counts > max_na_threshold].index.tolist()
+    yahoo_common = sorted(set(close_df.columns) & set(high_df.columns) & set(low_df.columns))
+    yahoo_all_missing = [
+        t for t in yahoo_common
+        if close_df[t].isna().all() or high_df[t].isna().all() or low_df[t].isna().all()
+    ]
+    yahoo_failed_all = sorted(set(yahoo_failed_tickers) | set(yahoo_all_missing))
+    stooq_candidates = yahoo_failed_all
+    stooq_success = []
+    stooq_failed = []
 
-    if high_na_tickers:
-        close_df = close_df.drop(columns=high_na_tickers, errors='ignore')
-        high_df = high_df.drop(columns=high_na_tickers, errors='ignore')
-        low_df = low_df.drop(columns=high_na_tickers, errors='ignore')
+    for ticker in stooq_candidates:
+        try:
+            fallback = fetch_stooq_ohlc(ticker, start, end)
+            ohlc = merge_fallback_ohlc(
+                {'High': high_df, 'Low': low_df, 'Close': close_df},
+                fallback
+            )
+            high_df, low_df, close_df = ohlc['High'], ohlc['Low'], ohlc['Close']
+            stooq_success.append(ticker)
+        except Exception:
+            stooq_failed.append(ticker)
 
-    close_df = close_df.ffill().bfill()
-    high_df = high_df.ffill().bfill()
-    low_df = low_df.ffill().bfill()
+    common_tickers = sorted(set(close_df.columns) & set(high_df.columns) & set(low_df.columns))
+    all_missing_tickers = [
+        t for t in common_tickers
+        if close_df[t].isna().all() or high_df[t].isna().all() or low_df[t].isna().all()
+    ]
 
-    common_tickers = list(set(close_df.columns) & set(high_df.columns) & set(low_df.columns))
+    if all_missing_tickers:
+        close_df = close_df.drop(columns=all_missing_tickers, errors='ignore')
+        high_df = high_df.drop(columns=all_missing_tickers, errors='ignore')
+        low_df = low_df.drop(columns=all_missing_tickers, errors='ignore')
+
+    common_tickers = sorted(set(close_df.columns) & set(high_df.columns) & set(low_df.columns))
     close_df = close_df[common_tickers]
     high_df = high_df[common_tickers]
     low_df = low_df[common_tickers]
 
-    ohlc_dict = {'High': high_df, 'Low': low_df, 'Close': close_df}
+    valid_ohlc_mask = high_df.notna() & low_df.notna() & close_df.notna()
+    missing_counts = (~valid_ohlc_mask).sum(axis=0)
+    partial_history_tickers = sorted(missing_counts[missing_counts > 0].index.tolist())
+
+    close_df = close_df.ffill()
+    high_df = high_df.ffill()
+    low_df = low_df.ffill()
+
+    ohlc_dict = {'High': high_df, 'Low': low_df, 'Close': close_df, 'ValidOHLC': valid_ohlc_mask}
 
     stats = {
-        'requested': len(tickers),
-        'excluded_problematic': len(tickers) - len(clean_tickers),
-        'failed_download': len(failed_tickers),
-        'dropped_na': len(high_na_tickers),
+        'requested': len(clean_tickers),
+        'yahoo_loaded': len(clean_tickers) - len(yahoo_failed_all),
+        'yahoo_failed': len(yahoo_failed_all),
+        'yahoo_all_missing': len(yahoo_all_missing),
+        'stooq_attempted': len(stooq_candidates),
+        'stooq_filled': len(stooq_success),
+        'stooq_failed': len(stooq_failed),
+        'all_missing_after_fallback': len(all_missing_tickers),
+        'partial_history_kept': len(partial_history_tickers),
         'final_count': len(common_tickers),
+        'yahoo_failed_tickers': yahoo_failed_all,
+        'stooq_filled_tickers': sorted(stooq_success),
+        'stooq_failed_tickers': sorted(stooq_failed),
+        'all_missing_after_fallback_tickers': sorted(all_missing_tickers),
+        'partial_history_tickers': partial_history_tickers,
     }
 
     return close_df, ohlc_dict, stats
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_index_close(symbol: str, period: str) -> pd.Series:
+def get_index_close(symbol: str, start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:
     """Download and extract index close series."""
-    df = yf.download(symbol, period=period, interval="1d", auto_adjust=True, progress=False)
+    df = yf.download(
+        symbol,
+        start=pd.Timestamp(start).strftime("%Y-%m-%d"),
+        end=pd.Timestamp(end).strftime("%Y-%m-%d"),
+        interval="1d",
+        auto_adjust=True,
+        progress=False
+    )
 
     if df is None or df.empty:
         raise RuntimeError(f"No data returned for {symbol}")
@@ -350,6 +599,7 @@ def get_index_close(symbol: str, period: str) -> pd.Series:
         s = s.iloc[:, 0]
 
     s = pd.to_numeric(s, errors='coerce').dropna()
+    s.index = pd.DatetimeIndex(pd.to_datetime(s.index).tz_localize(None).normalize())
     s.name = symbol
     return s
 
@@ -448,10 +698,35 @@ def calculate_macdv_breadth(
     extreme_threshold: float,
     strong_threshold: float,
     hist_ob_threshold: float,
-    hist_os_threshold: float
+    hist_os_threshold: float,
+    active_mask: pd.DataFrame = None,
+    valid_ohlc_mask: pd.DataFrame = None
 ) -> pd.DataFrame:
     """Calculate breadth metrics per paper framework."""
-    total = macdv.shape[1]
+    common_idx = macdv.index.intersection(macdv_signal.index).intersection(macdv_hist.index)
+    common_cols = sorted(set(macdv.columns) & set(macdv_signal.columns) & set(macdv_hist.columns))
+
+    macdv = macdv.loc[common_idx, common_cols]
+    macdv_signal = macdv_signal.loc[common_idx, common_cols]
+    macdv_hist = macdv_hist.loc[common_idx, common_cols]
+
+    if active_mask is None:
+        active = pd.DataFrame(True, index=common_idx, columns=common_cols)
+    else:
+        active = active_mask.reindex(index=common_idx, columns=common_cols, fill_value=False).astype(bool)
+
+    if valid_ohlc_mask is None:
+        valid_prices = pd.DataFrame(True, index=common_idx, columns=common_cols)
+    else:
+        valid_prices = valid_ohlc_mask.reindex(index=common_idx, columns=common_cols, fill_value=False).astype(bool)
+
+    valid_signal = macdv.notna() & macdv_signal.notna() & macdv_hist.notna()
+    eligible = active & valid_prices & valid_signal
+
+    active_total = active.sum(axis=1)
+    price_valid_total = (active & valid_prices).sum(axis=1)
+    denominator = eligible.sum(axis=1)
+    denominator_nonzero = denominator.replace(0, np.nan)
 
     bullish = (macdv > macdv_signal)
     bearish = (macdv < macdv_signal)
@@ -467,31 +742,37 @@ def calculate_macdv_breadth(
 
     out = pd.DataFrame(index=macdv.index)
 
-    out['MacBull'] = bullish.sum(axis=1)
-    out['MacBear'] = bearish.sum(axis=1)
-    out['MacBull%'] = out['MacBull'] / total * 100
-    out['MacBear%'] = out['MacBear'] / total * 100
+    out['ActiveConstituents'] = active_total
+    out['PriceValidConstituents'] = price_valid_total
+    out['BreadthDenominator'] = denominator
+    out['PriceCoveragePct'] = price_valid_total / active_total.replace(0, np.nan) * 100
+    out['SignalCoveragePct'] = denominator / active_total.replace(0, np.nan) * 100
+
+    out['MacBull'] = (bullish & eligible).sum(axis=1)
+    out['MacBear'] = (bearish & eligible).sum(axis=1)
+    out['MacBull%'] = out['MacBull'] / denominator_nonzero * 100
+    out['MacBear%'] = out['MacBear'] / denominator_nonzero * 100
     out['MacBullBear%'] = out['MacBull%'] / out['MacBear%'].replace(0, np.nan)
 
-    out['ExtremeBull'] = extreme_bull.sum(axis=1)
-    out['StrongBull'] = strong_bull.sum(axis=1)
-    out['WeakMomentum'] = weak.sum(axis=1)
-    out['StrongBear'] = strong_bear.sum(axis=1)
-    out['ExtremeBear'] = extreme_bear.sum(axis=1)
+    out['ExtremeBull'] = (extreme_bull & eligible).sum(axis=1)
+    out['StrongBull'] = (strong_bull & eligible).sum(axis=1)
+    out['WeakMomentum'] = (weak & eligible).sum(axis=1)
+    out['StrongBear'] = (strong_bear & eligible).sum(axis=1)
+    out['ExtremeBear'] = (extreme_bear & eligible).sum(axis=1)
 
-    out['ExtremeBull%'] = out['ExtremeBull'] / total * 100
-    out['StrongBull%'] = out['StrongBull'] / total * 100
-    out['WeakMomentum%'] = out['WeakMomentum'] / total * 100
-    out['StrongBear%'] = out['StrongBear'] / total * 100
-    out['ExtremeBear%'] = out['ExtremeBear'] / total * 100
+    out['ExtremeBull%'] = out['ExtremeBull'] / denominator_nonzero * 100
+    out['StrongBull%'] = out['StrongBull'] / denominator_nonzero * 100
+    out['WeakMomentum%'] = out['WeakMomentum'] / denominator_nonzero * 100
+    out['StrongBear%'] = out['StrongBear'] / denominator_nonzero * 100
+    out['ExtremeBear%'] = out['ExtremeBear'] / denominator_nonzero * 100
 
     out['NetMomentum'] = (
         (out['ExtremeBull%'] * 2 + out['StrongBull%']) -
         (out['ExtremeBear%'] * 2 + out['StrongBear%'])
     )
 
-    out['HistogramOB%'] = hist_ob.sum(axis=1) / total * 100
-    out['HistogramOS%'] = hist_os.sum(axis=1) / total * 100
+    out['HistogramOB%'] = (hist_ob & eligible).sum(axis=1) / denominator_nonzero * 100
+    out['HistogramOS%'] = (hist_os & eligible).sum(axis=1) / denominator_nonzero * 100
 
     return out
 
@@ -822,19 +1103,23 @@ def create_comprehensive_plot(
 # Main App
 # -----------------------------------------------------------------------------
 def main():
-    # Fetch tickers
-    with st.spinner("Fetching S&P 500 constituents..."):
+    # Fetch current production universe
+    with st.spinner("Fetching current S&P 500 constituents..."):
         try:
             tickers = get_sp500_tickers()
-            st.sidebar.success(f"Loaded {len(tickers)} tickers")
+            chart_start, download_start, download_end = resolve_current_period_window(PERIOD, WARMUP_BARS)
+            chart_end = download_end - pd.Timedelta(days=1)
+            if not tickers:
+                raise RuntimeError("No current S&P 500 constituents loaded")
+            st.sidebar.success(f"Loaded {len(tickers)} current tickers")
         except Exception as e:
-            st.error(f"Failed to fetch tickers: {e}")
+            st.error(f"Failed to fetch current S&P 500 constituents: {e}")
             st.stop()
 
     # Download data
     with st.spinner("Downloading market data..."):
         try:
-            close_df, ohlc_dict, stats = download_data_chunked(tickers, PERIOD)
+            close_df, ohlc_dict, stats = download_data_chunked(tickers, download_start, download_end)
         except Exception as e:
             st.error(f"Failed to download data: {e}")
             st.stop()
@@ -842,7 +1127,7 @@ def main():
     # Download SPX
     with st.spinner("Downloading S&P 500 index..."):
         try:
-            spx_close = get_index_close('^GSPC', PERIOD)
+            spx_close = get_index_close('^GSPC', download_start, download_end)
         except Exception as e:
             st.error(f"Failed to download SPX: {e}")
             st.stop()
@@ -856,17 +1141,22 @@ def main():
             ATR_WIN
         )
 
-        # Warmup trim
-        close_trimmed = close_df.iloc[WARMUP_BARS:]
-        atr_trimmed = atr_df.iloc[WARMUP_BARS:]
-
-        # MACD-V
-        macdv, macdv_signal, macdv_hist = calculate_macdv(
-            close_trimmed,
-            atr_trimmed,
+        # MACD-V uses the pre-chart download window for indicator warmup.
+        macdv_all, macdv_signal_all, macdv_hist_all = calculate_macdv(
+            close_df,
+            atr_df,
             EMA_SHORT,
             EMA_LONG,
             SIG_WIN
+        )
+        macdv = macdv_all.loc[macdv_all.index >= chart_start]
+        macdv_signal = macdv_signal_all.loc[macdv_signal_all.index >= chart_start]
+        macdv_hist = macdv_hist_all.loc[macdv_hist_all.index >= chart_start]
+
+        valid_ohlc_mask = ohlc_dict['ValidOHLC'].reindex(
+            index=macdv.index,
+            columns=macdv.columns,
+            fill_value=False
         )
 
         # Breadth
@@ -875,28 +1165,37 @@ def main():
             EXTREME_THRESHOLD,
             STRONG_THRESHOLD,
             HISTOGRAM_OB_THRESHOLD,
-            HISTOGRAM_OS_THRESHOLD
+            HISTOGRAM_OS_THRESHOLD,
+            valid_ohlc_mask=valid_ohlc_mask
         )
 
         # Align SPX and add regime
         common_idx = breadth_df.index.intersection(spx_close.index)
-        spx_aligned = spx_close.reindex(common_idx).ffill().bfill()
-        breadth_df = breadth_df.reindex(common_idx).ffill()
+        spx_aligned = spx_close.reindex(common_idx).ffill()
+        breadth_df = breadth_df.reindex(common_idx)
 
         breadth_df = add_trend_regime(
             spx_aligned, breadth_df,
             EMA_20, EMA_50, EMA_100, EMA_200
         )
 
+    if breadth_df.empty:
+        st.error("No breadth data could be calculated for the selected period.")
+        st.stop()
+
     # Display stats
-    col1, col2, col3, col4 = st.columns(4)
+    last = breadth_df.iloc[-1]
+    latest_effective_coverage = last['BreadthDenominator'] / len(tickers) * 100
+    col1, col2, col3, col4, col5 = st.columns(5)
     with col1:
-        st.metric("Tickers Analyzed", stats['final_count'])
+        st.metric("Current Universe", len(tickers))
     with col2:
-        st.metric("Data Points", len(breadth_df))
+        st.metric("Breadth Denominator", int(last['BreadthDenominator']))
     with col3:
-        st.metric("Date Range", f"{breadth_df.index.min().strftime('%Y-%m-%d')} to {breadth_df.index.max().strftime('%Y-%m-%d')}")
+        st.metric("Universe Coverage", f"{latest_effective_coverage:.1f}%")
     with col4:
+        st.metric("Data Points", len(breadth_df))
+    with col5:
         st.metric("Current Regime", breadth_df['TrendRegime'].iloc[-1])
 
     # Create and display chart
@@ -905,11 +1204,13 @@ def main():
 
     # Current State Summary
     st.subheader("Current Market State")
-    last = breadth_df.iloc[-1]
 
     col1, col2, col3 = st.columns(3)
     with col1:
         st.markdown("**Breadth**")
+        st.write(f"Current Universe: {len(tickers)}")
+        st.write(f"Breadth Denominator: {int(last['BreadthDenominator'])}")
+        st.write(f"Universe Coverage: {latest_effective_coverage:.2f}%")
         st.write(f"Bull%: {last['MacBull%']:.2f}%")
         st.write(f"Bear%: {last['MacBear%']:.2f}%")
         st.write(f"Bull/Bear Ratio: {last['MacBullBear%']:.2f}")

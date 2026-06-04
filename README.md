@@ -17,7 +17,7 @@ Implementation based on: [MACD-V: Volatility Normalised Momentum (SSRN 4099617)]
   6. Histogram Breadth (OB/OS %)
 
 - **Configurable Parameters**:
-  - Data period (1Y/3Y/5Y/10Y/Max)
+  - Data period (1Y/2Y/3Y/4Y/5Y/10Y)
   - MACD-V windows (EMA Short/Long, Signal, ATR)
   - Momentum thresholds (Extreme, Strong, Histogram OB/OS)
   - Trend EMAs (20/50/100/200)
@@ -38,11 +38,13 @@ Implementation based on: [MACD-V: Volatility Normalised Momentum (SSRN 4099617)]
 
 ## Data Sources
 
-- **S&P 500 Constituents**: GitHub datasets / Wikipedia (fallback chain)
-- **Market Data**: yfinance (Yahoo Finance)
+- **S&P 500 Constituents**: current S&P 500 constituent list
+- **Market Data**: yfinance (Yahoo Finance) as the primary daily OHLC source
+- **Fallback OHLC**: Stooq is used only for residual ticker-level daily OHLC failures
 
 ## Notes
 
 - Data download may take 1-2 minutes due to fetching ~500 tickers
 - Results are cached for 1 hour to improve performance
-- Wilder smoothing is used for ATR (alpha = 1/period, not 2/(period+1))
+- ATR is calculated using Welles Wilder’s smoothing method. This is equivalent to an exponential smoothing update with alpha = 1 / period. This differs from the standard EMA convention, where alpha = 2 / (period + 1).
+- Breadth denominators are date-specific: current S&P 500 constituents with valid MACD-V signals on that date
